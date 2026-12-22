@@ -1,5 +1,6 @@
 //! macOS-style confirmation for Restart, Shut Down and Sign Out, with a countdown, plus
-//! immediate Sleep. `ABRA_POWER_DRYRUN=1` turns every final action into a log line.
+//! immediate Sleep. The same card, without a countdown, confirms emptying the Recycle Bin.
+//! `ABRA_POWER_DRYRUN=1` turns every final action into a log line.
 
 use crate::dock::menu::{rounded, tint};
 use crate::popup::Popup;
@@ -33,6 +34,7 @@ pub enum Action {
     ShutDown,
     Restart,
     SignOut,
+    EmptyTrash,
 }
 
 impl Action {
@@ -41,15 +43,23 @@ impl Action {
             Action::ShutDown => "shutdown",
             Action::Restart => "restart",
             Action::SignOut => "signout",
+            Action::EmptyTrash => "empty-trash",
         }
     }
 
-    fn sym(self) -> Sym {
+    /// Glyph on the accent disc; None draws the Dock's trash can instead.
+    fn sym(self) -> Option<Sym> {
         match self {
-            Action::ShutDown => Sym::Power,
-            Action::Restart => Sym::Restart,
-            Action::SignOut => Sym::SignOut,
+            Action::ShutDown => Some(Sym::Power),
+            Action::Restart => Some(Sym::Restart),
+            Action::SignOut => Some(Sym::SignOut),
+            Action::EmptyTrash => None,
         }
+    }
+
+    /// Fires by itself when the countdown runs out.
+    fn timed(self) -> bool {
+        self != Action::EmptyTrash
     }
 
     fn title(self) -> &'static str {
@@ -57,11 +67,14 @@ impl Action {
             Action::ShutDown => "Yakin ingin mematikan komputer sekarang?",
             Action::Restart => "Yakin ingin memulai ulang komputer sekarang?",
             Action::SignOut => "Yakin ingin keluar dari akun sekarang?",
+            Action::EmptyTrash => "Yakin ingin menghapus permanen semua item di tempat sampah?",
         })
     }
 
+    /// The line under the title: the countdown, or that emptying the bin is final.
     fn countdown(self, n: u64) -> String {
         let (many, one) = match self {
+            Action::EmptyTrash => return prefs::tr("Tindakan ini tidak dapat dibatalkan.").to_string(),
             Action::ShutDown => (
                 "Jika tidak ada tindakan, komputer akan mati otomatis dalam {n} detik.",
                 "Jika tidak ada tindakan, komputer akan mati otomatis dalam 1 detik.",
@@ -87,17 +100,34 @@ impl Action {
             Action::ShutDown => "Matikan",
             Action::Restart => "Mulai Ulang",
             Action::SignOut => "Keluar",
+            Action::EmptyTrash => "Kosongkan Sampah",
         })
     }
 
     /// Non-forced commands, so Windows still warns about apps with unsaved work.
-    fn command(self) -> (&'static str, &'static str) {
+    fn command(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Action::ShutDown => ("shutdown.exe", "/s /t 0"),
-            Action::Restart => ("shutdown.exe", "/r /t 0"),
-            Action::SignOut => ("shutdown.exe", "/l"),
+            Action::ShutDown => Some(("shutdown.exe", "/s /t 0")),
+            Action::Restart => Some(("shutdown.exe", "/r /t 0")),
+            Action::SignOut => Some(("shutdown.exe", "/l")),
+            Action::EmptyTrash => None,
         }
     }
+}
+
+/// Empties the bin off the UI thread, so a big bin does not freeze the Dock.
+fn empty_trash() {
+    if dry_run() {
+        log::line("power", "dry-run: empty-trash skipped");
+        return;
+    }
+    log::line("power", "fire: empty-trash");
+    std::thread::spawn(|| {
+        if let Err(e) = nacre_platform::recycle::empty() {
+            log::line("power", &format!("empty-trash failed: {e}"));
+        }
+        crate::dock::recheck_trash();
+    });
 }
 
 /// True when ABRA was started with `ABRA_POWER_DRYRUN=1`.
@@ -227,7 +257,10 @@ fn finish(fire: bool) {
         log::line("power", &format!("dialog cancelled: {}", act.name()));
         return;
     }
-    let (file, args) = act.command();
+    let Some((file, args)) = act.command() else {
+        empty_trash();
+        return;
+    };
     if dry_run() {
         log::line("power", &format!("dry-run: {} skipped ({file} {args})", act.name()));
     } else {
@@ -312,9 +345,18 @@ fn build(comp: &Compositor, act: Action) -> Result<Dlg> {
     let mut y = 22.0 * d;
     let disc = 54.0 * d;
     let dx = ((w - disc) / 2.0).round();
-    content.Children()?.InsertAtTop(&rounded(comp, (dx, y, disc, disc), disc / 2.0, prefs::accent_c(255))?)?;
-    let n = (28.0 * d).round() as u32;
-    let surface = gfx.surface_from_bgra(n, n, &nacre_core::symbols::render(act.sym(), n, [255, 255, 255]))?;
+    let (n, bgra) = match act.sym() {
+        Some(sym) => {
+            content.Children()?.InsertAtTop(&rounded(comp, (dx, y, disc, disc), disc / 2.0, prefs::accent_c(255))?)?;
+            let n = (28.0 * d).round() as u32;
+            (n, nacre_core::symbols::render(sym, n, [255, 255, 255]))
+        }
+        None => {
+            let n = disc.round() as u32;
+            (n, nacre_core::iconplate::free(&nacre_core::trash::icon(n, true), n))
+        }
+    };
+    let surface = gfx.surface_from_bgra(n, n, &bgra)?;
     let brush = comp.CreateSurfaceBrushWithSurface(&surface)?;
     brush.SetStretch(CompositionStretch::None)?;
     let icon = comp.CreateSpriteVisual()?;
@@ -393,7 +435,7 @@ impl Dlg {
 
     /// Updates the countdown line; returns true when time is up.
     fn tick(&mut self) -> bool {
-        let n = self.remaining();
+        let n = if self.act.timed() { self.remaining() } else { 1 };
         if n == 0 {
             return true;
         }

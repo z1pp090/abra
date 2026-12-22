@@ -236,6 +236,16 @@ pub fn request_appbar_resync() {
     }
 }
 
+/// Checks the Recycle Bin now instead of at the next poll. Callable from any thread.
+pub fn recheck_trash() {
+    let h = DOCK_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_TIMER, WPARAM(TIMER_TRASH), LPARAM(0));
+        }
+    }
+}
+
 static PENDING_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static LAST_FG: AtomicIsize = AtomicIsize::new(0);
 
@@ -1363,7 +1373,7 @@ impl Dock {
         let mut items = Vec::new();
         if info.trash {
             items.push(menu::Item::action(CMD_TRASH_OPEN, crate::prefs::tr("Buka"), true));
-            items.push(menu::Item::action(CMD_TRASH_EMPTY, crate::prefs::tr("Kosongkan tempat sampah"), true));
+            items.push(menu::Item::action(CMD_TRASH_EMPTY, crate::prefs::tr("Kosongkan tempat sampah…"), nacre_platform::recycle::is_full()));
         }
         if let Some(it) = &info.item {
             items.push(menu::Item::action(CMD_OPEN, crate::prefs::tr("Buka"), true));
@@ -1646,10 +1656,7 @@ impl Dock {
             }
             CMD_SETTINGS => crate::settings_win::open(&self.comp),
             CMD_TRASH_OPEN => launch::open("shell:RecycleBinFolder"),
-            CMD_TRASH_EMPTY => unsafe {
-                let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(Some(self.hwnd), windows::core::PCWSTR::null(), 0);
-                timer(self.hwnd, TIMER_TRASH, 300);
-            },
+            CMD_TRASH_EMPTY => crate::powerdlg::ask(&self.comp, crate::powerdlg::Action::EmptyTrash),
             CMD_ADD => {
                 let picked = nacre_platform::pick::open_file(
                     crate::prefs::tr("Pilih aplikasi"),
