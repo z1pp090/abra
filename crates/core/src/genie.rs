@@ -6,9 +6,14 @@ pub struct Rect {
     pub h: f32,
 }
 
-const LAG: f32 = 0.72;
 pub const HANDOFF: f32 = 0.7;
-const NECK: f32 = 1.55;
+// Share of the timeline spent bending the sides into an S before the window starts to slide.
+const CURVE: f32 = 0.4;
+// The slide starts a little before the bend is finished, so the two phases hand over without a pause.
+const SLIDE_FROM: f32 = 0.3;
+// When the window already reaches into the Deck row, the squeeze into the icon eases in over this
+// part of the slide instead of snapping in on the first frame.
+const SQUEEZE_IN: f32 = 0.35;
 
 fn smooth(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
@@ -24,38 +29,46 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-pub fn progress(i: usize, n: usize, tau: f32) -> f32 {
-    let v = (i as f32 + 0.5) / n.max(1) as f32;
-    ((tau * (1.0 + LAG) - LAG * (1.0 - v)) / 1.0).clamp(0.0, 1.0)
+/// The genie needs the icon below the top of the window: the sides bend down into it.
+pub fn fits(win: Rect, icon: Rect) -> bool {
+    win.w >= 1.0 && win.h >= 1.0 && icon.w >= 1.0 && icon.h >= 1.0 && icon.y > win.y + 1.0
 }
 
-pub fn slice(i: usize, n: usize, tau: f32, win: Rect, icon: Rect) -> ((f32, f32), (f32, f32)) {
-    let n = n.max(1);
-    let sh = win.h / n as f32;
-    let y_of = |j: usize| -> f32 {
-        let down = smoother(progress(j, n, tau));
-        lerp(win.y + j as f32 * sh, icon.y + j as f32 * icon.h / n as f32, down)
-    };
-    let s = progress(i, n, tau);
-    let y = y_of(i);
-    let y_next = if i + 1 < n { y_of(i + 1) } else { y + lerp(sh, icon.h / n as f32, smoother(s)) };
-    let row_h = (y_next - y).max(0.0);
-    let k = smooth(s * NECK);
-    let width = lerp(win.w, icon.w, k).max(1.0);
-    let cx = lerp(win.x + win.w / 2.0, icon.x + icon.w / 2.0, k);
-    ((cx - width / 2.0, y), (width / win.w.max(1.0), ((row_h + 1.5) / sh.max(0.001)).max(0.001)))
+/// Bend (0..1) and slide (0..1) for a point of the minimize timeline.
+pub fn phases(tau: f32) -> (f32, f32) {
+    let tau = tau.clamp(0.0, 1.0);
+    (smoother(tau / CURVE), smooth((tau - SLIDE_FROM) / (1.0 - SLIDE_FROM)))
 }
 
+/// One side of the tube: an S from the window side at the window top to the icon side at the icon top.
+pub fn side(y: f32, top: f32, bottom: f32, from: f32, to: f32) -> f32 {
+    let u = (y - top) / (bottom - top).max(1.0);
+    lerp(from, to, smoother(u))
+}
+
+/// Rows that have gone past the icon top pile up inside the icon instead of leaving it.
+/// Same slope as the identity at `start`, so the content does not kink where it enters.
+pub fn squeeze(y: f32, start: f32, depth: f32) -> f32 {
+    if y <= start {
+        y
+    } else {
+        let d = depth.max(1.0);
+        start + d * (1.0 - (-(y - start) / d).exp())
+    }
+}
+
+/// Left, right and screen y of the boundary `j` (0..=n) between content rows at `tau`.
 pub fn edge(j: usize, n: usize, tau: f32, win: Rect, icon: Rect) -> (f32, f32, f32) {
     let n = n.max(1);
-    let j = j.min(n);
-    let v = j as f32 / n as f32;
-    let p = (tau * (1.0 + LAG) - LAG * (1.0 - v)).clamp(0.0, 1.0);
-    let y = lerp(win.y + v * win.h, icon.y + v * icon.h, smoother(p));
-    let k = smooth(p * NECK);
-    let width = lerp(win.w, icon.w, k).max(1.0);
-    let cx = lerp(win.x + win.w / 2.0, icon.x + icon.w / 2.0, k);
-    (cx - width / 2.0, cx + width / 2.0, y)
+    let v = j.min(n) as f32 / n as f32;
+    let (bend, slide) = phases(tau);
+    let drop = (icon.y - win.y).max(0.0);
+    let rigid = win.y + v * win.h + slide * drop;
+    let k = if win.y + win.h > icon.y { smooth(slide / SQUEEZE_IN) } else { 1.0 };
+    let y = lerp(rigid, squeeze(rigid, icon.y, icon.h), k);
+    let l = side(y, win.y, icon.y, win.x, icon.x);
+    let r = side(y, win.y, icon.y, win.x + win.w, icon.x + icon.w);
+    (lerp(win.x, l, bend), lerp(win.x + win.w, r, bend), y)
 }
 
 pub fn strip_matrix(top: (f32, f32, f32), bottom: (f32, f32, f32), w: f32, sh: f32) -> [f32; 16] {
@@ -86,67 +99,141 @@ mod tests {
 
     const WIN: Rect = Rect { x: 200.0, y: 100.0, w: 800.0, h: 600.0 };
     const ICON: Rect = Rect { x: 900.0, y: 1000.0, w: 48.0, h: 48.0 };
+    // A tall window whose bottom already sits below the top of the Deck icons.
+    const TALL: Rect = Rect { x: 100.0, y: 20.0, w: 900.0, h: 1010.0 };
+
+    fn width(e: (f32, f32, f32)) -> f32 {
+        e.1 - e.0
+    }
 
     #[test]
-    fn starts_as_the_window_and_ends_in_the_icon() {
+    fn edges_start_as_the_window_and_end_in_the_icon() {
         let n = 60;
-        for i in [0, 30, 59] {
-            let ((x, y), (sx, _)) = slice(i, n, 0.0, WIN, ICON);
-            assert!((x - WIN.x).abs() < 0.01 && (y - (WIN.y + i as f32 * 10.0)).abs() < 0.01 && (sx - 1.0).abs() < 1e-4);
-            let ((x, y), (sx, _)) = slice(i, n, 1.0, WIN, ICON);
-            assert!((x - ICON.x).abs() < 0.01, "irisan {i} x={x}");
-            assert!(y >= ICON.y - 0.01 && y <= ICON.y + ICON.h, "irisan {i} y={y}");
-            assert!((sx - ICON.w / WIN.w).abs() < 1e-3);
+        for j in [0, 30, 60] {
+            let (l, r, y) = edge(j, n, 0.0, WIN, ICON);
+            assert!((l - WIN.x).abs() < 0.01 && (r - WIN.x - WIN.w).abs() < 0.01 && (y - WIN.y - j as f32 * 10.0).abs() < 0.01);
+            let (l, r, y) = edge(j, n, 1.0, WIN, ICON);
+            assert!((l - ICON.x).abs() < 0.01 && (r - ICON.x - ICON.w).abs() < 0.01, "boundary {j}: l={l} r={r}");
+            assert!(y >= ICON.y - 0.01 && y <= ICON.y + ICON.h + 0.01, "boundary {j}: y={y}");
         }
     }
 
     #[test]
-    fn bottom_slices_lead_and_narrow_first_forming_a_funnel() {
+    fn first_phase_bends_the_bottom_and_leaves_the_top_in_place() {
         let n = 60;
-        let tau = 0.45;
-        let w_top = slice(0, n, tau, WIN, ICON).1 .0;
-        let w_mid = slice(30, n, tau, WIN, ICON).1 .0;
-        let w_bot = slice(59, n, tau, WIN, ICON).1 .0;
-        assert!(w_top > w_mid && w_mid > w_bot, "corong: atas {w_top} > tengah {w_mid} > bawah {w_bot}");
-        assert!(progress(59, n, tau) > progress(0, n, tau));
+        let tau = SLIDE_FROM;
+        let top = edge(0, n, tau, WIN, ICON);
+        let mid = edge(30, n, tau, WIN, ICON);
+        let bot = edge(n, n, tau, WIN, ICON);
+        assert!((top.2 - WIN.y).abs() < 0.01 && (bot.2 - WIN.y - WIN.h).abs() < 0.01, "the window must not move yet");
+        assert!((width(top) - WIN.w).abs() < 0.5, "the top keeps its width: {}", width(top));
+        assert!(width(top) > width(mid) && width(mid) > width(bot), "funnel: {} > {} > {}", width(top), width(mid), width(bot));
+        let target = |y: f32| side(y, WIN.y, ICON.y, WIN.x + WIN.w / 2.0, ICON.x + ICON.w / 2.0);
+        let centre = (bot.0 + bot.1) / 2.0;
+        assert!(centre > WIN.x + WIN.w / 2.0 && centre < target(bot.2) + 0.01, "the bottom leans towards the icon: {centre}");
     }
 
     #[test]
-    fn neighbouring_slices_change_smoothly() {
-        let n = 80;
-        for k in 0..=20 {
-            let tau = k as f32 / 20.0;
-            for i in 1..n {
-                let a = slice(i - 1, n, tau, WIN, ICON).1 .0;
-                let b = slice(i, n, tau, WIN, ICON).1 .0;
-                assert!((a - b).abs() < 0.08, "lompatan lebar di tau={tau} irisan {i}: {a} → {b}");
+    fn sides_are_an_s_curve_flat_at_both_ends() {
+        let (top, bottom, from, to) = (100.0, 1000.0, 200.0, 900.0);
+        let at = |y: f32| side(y, top, bottom, from, to);
+        assert!((at(top) - from).abs() < 1e-3 && (at(bottom) - to).abs() < 1e-3);
+        assert!((at(top - 50.0) - from).abs() < 1e-3 && (at(bottom + 50.0) - to).abs() < 1e-3, "clamped outside the tube");
+        let slope = |y: f32| (at(y + 1.0) - at(y - 1.0)) / 2.0;
+        let full = (to - from) / (bottom - top);
+        assert!(slope(top + 2.0) < 0.01 * full && slope(bottom - 2.0) < 0.01 * full, "flat where it leaves the window and enters the icon");
+        assert!(slope(550.0) > full, "steepest in the middle");
+        let bend = |y: f32| at(y + 10.0) - 2.0 * at(y) + at(y - 10.0);
+        assert!(bend(300.0) > 0.0 && bend(800.0) < 0.0, "curvature changes sign: an S, not a C");
+        let mut last = at(top);
+        for k in 1..=90 {
+            let x = at(top + k as f32 * 10.0);
+            assert!(x >= last - 1e-4, "monotonic");
+            last = x;
+        }
+    }
+
+    #[test]
+    fn squeeze_is_smooth_and_stays_inside_the_icon() {
+        let (start, depth) = (1000.0, 48.0);
+        assert_eq!(squeeze(900.0, start, depth), 900.0);
+        let d = (squeeze(start + 0.01, start, depth) - start) / 0.01;
+        assert!((d - 1.0).abs() < 0.01, "no kink at the icon top: slope {d}");
+        let mut last = start;
+        // Past ~400 px the curve is flat to within an f32 ulp, so only the visible range is checked.
+        for k in 1..40 {
+            let y = squeeze(start + k as f32 * 10.0, start, depth);
+            assert!(y > last && y < start + depth, "monotonic and inside: {y}");
+            last = y;
+        }
+    }
+
+    #[test]
+    fn rows_never_fold_and_sides_stay_between_window_and_icon() {
+        let n = 120;
+        for (win, icon) in [(WIN, ICON), (TALL, ICON)] {
+            for k in 0..=60 {
+                let tau = k as f32 / 60.0;
+                let mut last = f32::MIN;
+                for j in 0..=n {
+                    let e = edge(j, n, tau, win, icon);
+                    assert!(e.2 >= last - 1e-3, "rows fold at tau={tau} boundary {j}");
+                    last = e.2;
+                    assert!(width(e) >= icon.w - 0.5 && width(e) <= win.w + 0.5, "width {} at tau={tau} boundary {j}", width(e));
+                    assert!(e.0 >= win.x.min(icon.x) - 0.5 && e.1 <= (win.x + win.w).max(icon.x + icon.w) + 0.5);
+                }
             }
         }
     }
 
     #[test]
-    fn slices_stay_joined_without_gaps() {
-        let n = 60;
-        for k in 0..=24 {
-            let tau = k as f32 / 24.0;
-            for i in 0..n - 1 {
-                let ((_, y), (_, sy)) = slice(i, n, tau, WIN, ICON);
-                let ((_, y2), _) = slice(i + 1, n, tau, WIN, ICON);
-                let bottom = y + sy * (WIN.h / n as f32);
-                assert!(bottom >= y2 - 0.01, "celah di tau={tau} irisan {i}: bawah {bottom} < atas berikutnya {y2}");
+    fn nothing_jumps_between_frames() {
+        let n = 120;
+        for (win, icon) in [(WIN, ICON), (TALL, ICON)] {
+            for restore in [false, true] {
+                let frames = 2000;
+                for f in 1..=frames {
+                    let (t0, t1) = ((f - 1) as f32 / frames as f32, f as f32 / frames as f32);
+                    let (a, b) = (tau_at(t0, restore), tau_at(t1, restore));
+                    for j in (0..=n).step_by(6) {
+                        let (p, q) = (edge(j, n, a, win, icon), edge(j, n, b, win, icon));
+                        let jump = (p.0 - q.0).abs().max((p.1 - q.1).abs()).max((p.2 - q.2).abs());
+                        assert!(jump < 8.0, "jump of {jump}px at t={t1} boundary {j} restore={restore}");
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn tall_window_overlapping_the_deck_starts_as_itself() {
+        let n = 120;
+        for j in 0..=n {
+            let (l, r, y) = edge(j, n, 0.0, TALL, ICON);
+            let y0 = TALL.y + j as f32 * TALL.h / n as f32;
+            assert!((l - TALL.x).abs() < 0.01 && (r - TALL.x - TALL.w).abs() < 0.01 && (y - y0).abs() < 0.01, "boundary {j}");
+        }
+        for j in [0, 60, 120] {
+            let (l, r, y) = edge(j, n, 1.0, TALL, ICON);
+            assert!((l - ICON.x).abs() < 0.01 && (r - ICON.x - ICON.w).abs() < 0.01 && y >= ICON.y - 0.01 && y <= ICON.y + ICON.h + 0.01);
+        }
+    }
+
+    #[test]
+    fn genie_only_when_the_icon_is_below_the_window_top() {
+        assert!(fits(WIN, ICON) && fits(TALL, ICON));
+        assert!(!fits(WIN, Rect { y: 50.0, ..ICON }));
+        assert!(!fits(Rect { h: 0.0, ..WIN }, ICON));
     }
 
     #[test]
     fn restore_is_already_the_full_window_at_handoff() {
         let n = 120;
         let tau = tau_at(HANDOFF, true);
-        for i in 0..n {
-            let ((x, y), (sx, sy)) = slice(i, n, tau, WIN, ICON);
-            let y0 = WIN.y + i as f32 * WIN.h / n as f32;
-            assert!((x - WIN.x).abs() < 0.5 && (y - y0).abs() < 0.5, "irisan {i} belum di tempat: x={x} y={y}");
-            assert!((sx - 1.0).abs() < 1e-3 && sy >= 1.0, "irisan {i} belum penuh: sx={sx} sy={sy}");
+        for j in 0..=n {
+            let (l, r, y) = edge(j, n, tau, WIN, ICON);
+            let y0 = WIN.y + j as f32 * WIN.h / n as f32;
+            assert!((l - WIN.x).abs() < 0.5 && (r - WIN.x - WIN.w).abs() < 0.5 && (y - y0).abs() < 0.5, "boundary {j} not in place: l={l} r={r} y={y}");
         }
     }
 
@@ -157,6 +244,10 @@ mod tests {
         assert!((tau_at(0.0, true) - 1.0).abs() < 1e-6);
         assert!(tau_at(1.0, true).abs() < 1e-6);
         assert!(tau_at(0.35, true) < 0.5);
+        assert_eq!(phases(0.0), (0.0, 0.0));
+        assert_eq!(phases(1.0), (1.0, 1.0));
+        let (bend, slide) = phases(CURVE);
+        assert!((bend - 1.0).abs() < 1e-6 && slide > 0.0 && slide < 0.1, "the slide has just started when the bend ends");
     }
 
     fn apply(m: &[f32; 16], u: f32, v: f32) -> (f32, f32) {
@@ -173,36 +264,36 @@ mod tests {
     #[test]
     fn strips_are_trapezoids_that_meet_edge_to_edge() {
         let n = 120;
-        let sh = WIN.h / n as f32;
-        for restore in [false, true] {
-            for k in 0..=40 {
-                let tau = tau_at(k as f32 / 40.0, restore);
-                for i in 0..n {
-                    let (a, b) = (edge(i, n, tau, WIN, ICON), edge(i + 1, n, tau, WIN, ICON));
-                    let m = strip_matrix(a, b, WIN.w, sh);
-                    assert!(close(apply(&m, 0.0, 0.0), (a.0, a.2)) && close(apply(&m, WIN.w, 0.0), (a.1, a.2)), "atas irisan {i} tau={tau}");
-                    assert!(close(apply(&m, 0.0, sh), (b.0, b.2)) && close(apply(&m, WIN.w, sh), (b.1, b.2)), "bawah irisan {i} tau={tau}");
-                    if i + 1 < n {
-                        let next = strip_matrix(b, edge(i + 2, n, tau, WIN, ICON), WIN.w, sh);
-                        assert!(close(apply(&m, 0.0, sh), apply(&next, 0.0, 0.0)) && close(apply(&m, WIN.w, sh), apply(&next, WIN.w, 0.0)), "tangga di irisan {i} tau={tau}");
+        for (win, icon) in [(WIN, ICON), (TALL, ICON)] {
+            let sh = win.h / n as f32;
+            for restore in [false, true] {
+                for k in 0..=40 {
+                    let tau = tau_at(k as f32 / 40.0, restore);
+                    for i in 0..n {
+                        let (a, b) = (edge(i, n, tau, win, icon), edge(i + 1, n, tau, win, icon));
+                        let m = strip_matrix(a, b, win.w, sh);
+                        assert!(close(apply(&m, 0.0, 0.0), (a.0, a.2)) && close(apply(&m, win.w, 0.0), (a.1, a.2)), "top of strip {i} tau={tau}");
+                        assert!(close(apply(&m, 0.0, sh), (b.0, b.2)) && close(apply(&m, win.w, sh), (b.1, b.2)), "bottom of strip {i} tau={tau}");
+                        if i + 1 < n {
+                            let next = strip_matrix(b, edge(i + 2, n, tau, win, icon), win.w, sh);
+                            assert!(close(apply(&m, 0.0, sh), apply(&next, 0.0, 0.0)) && close(apply(&m, win.w, sh), apply(&next, win.w, 0.0)), "step at strip {i} tau={tau}");
+                        }
                     }
-                    let (l, mid, r) = (apply(&m, 0.0, 0.0), apply(&m, 0.0, sh / 2.0), apply(&m, 0.0, sh));
-                    let cross = (mid.0 - l.0) * (r.1 - l.1) - (mid.1 - l.1) * (r.0 - l.0);
-                    let len = ((r.0 - l.0).powi(2) + (r.1 - l.1).powi(2)).sqrt().max(1e-3);
-                    assert!((cross / len).abs() < 0.5, "tepi kiri irisan {i} tidak lurus tau={tau}");
                 }
             }
         }
     }
 
     #[test]
-    fn edges_start_as_the_window_and_end_in_the_icon() {
-        let n = 60;
-        for j in [0, 30, 60] {
-            let (l, r, y) = edge(j, n, 0.0, WIN, ICON);
-            assert!((l - WIN.x).abs() < 0.01 && (r - WIN.x - WIN.w).abs() < 0.01 && (y - WIN.y - j as f32 * 10.0).abs() < 0.01);
-            let (l, r, y) = edge(j, n, 1.0, WIN, ICON);
-            assert!((l - ICON.x).abs() < 0.01 && (r - ICON.x - ICON.w).abs() < 0.01 && y >= ICON.y - 0.01 && y <= ICON.y + ICON.h + 0.01);
+    fn neighbouring_strips_bend_gently() {
+        let n = ((WIN.h / 5.0) as usize).clamp(48, 120);
+        for k in 0..=40 {
+            let tau = k as f32 / 40.0;
+            for j in 1..n {
+                let (a, b, c) = (edge(j - 1, n, tau, WIN, ICON), edge(j, n, tau, WIN, ICON), edge(j + 1, n, tau, WIN, ICON));
+                let kink = (a.0 - 2.0 * b.0 + c.0).abs();
+                assert!(kink < 3.0, "corner of {kink}px on the left side at tau={tau} boundary {j}");
+            }
         }
     }
 }

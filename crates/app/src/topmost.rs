@@ -65,7 +65,10 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-const BASE_LAYERS: [&str; 5] = ["NacreEdgeStrip", "NacreDock", "AbraMenuBar", "AbraNotchShadow", "AbraNotch"];
+/// Bottom to top. The window animation layer (`AbraFx`) goes first so the Dock
+/// and the bars stay over it: a window growing back to full size must not hide
+/// them for the length of the animation, as the real window does not either.
+const BASE_LAYERS: [&str; 6] = ["AbraFx", "NacreEdgeStrip", "NacreDock", "AbraMenuBar", "AbraNotchShadow", "AbraNotch"];
 
 fn class_of(h: HWND) -> String {
     let mut buf = [0u16; 64];

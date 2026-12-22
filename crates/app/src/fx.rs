@@ -116,7 +116,16 @@ fn enabled() -> bool {
 }
 
 fn genie_on() -> bool {
-    prefs::get().min_effect == 0
+    let p = prefs::get();
+    p.min_effect == 0 && !p.reduce_motion
+}
+
+fn genie_rect(r: (i32, i32, i32, i32)) -> nacre_core::genie::Rect {
+    nacre_core::genie::Rect { x: r.0 as f32, y: r.1 as f32, w: r.2.max(1) as f32, h: r.3.max(1) as f32 }
+}
+
+fn genie_fits(win: (i32, i32, i32, i32), icon: (i32, i32, i32, i32)) -> bool {
+    genie_on() && nacre_core::genie::fits(genie_rect(win), genie_rect(icon))
 }
 
 const START_DELAY: u32 = 40;
@@ -313,7 +322,7 @@ pub fn restore(target: isize, icon: (i32, i32, i32, i32), dock: isize) -> bool {
         };
         tracker::expect_foreground(target, (x, y, w, h), zoomed, START_DELAY + Kind::Restore.ms() + 400);
         let ms = Kind::Restore.ms();
-        let handoff = if genie_on() { (ms as f32 * nacre_core::genie::HANDOFF) as u32 } else { ms - 30 };
+        let handoff = if genie_fits((x, y, w, h), icon) { (ms as f32 * nacre_core::genie::HANDOFF) as u32 } else { ms - 30 };
         unsafe {
             SetTimer(Some(fx.hwnd), T_RESTORE, START_DELAY + handoff, None);
         }
@@ -384,8 +393,8 @@ impl Fx {
     }
 
     fn play(&mut self, surface: CompositionDrawingSurface, a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), kind: Kind) {
-        if matches!(kind, Kind::Minimize | Kind::Restore) && genie_on() {
-            let (win, icon) = if kind == Kind::Restore { (b, a) } else { (a, b) };
+        let (win, icon) = if kind == Kind::Restore { (b, a) } else { (a, b) };
+        if matches!(kind, Kind::Minimize | Kind::Restore) && genie_fits(win, icon) {
             let t0 = std::time::Instant::now();
             match self.play_genie(surface.clone(), win, icon, kind == Kind::Restore) {
                 Ok(()) => {
@@ -393,6 +402,7 @@ impl Fx {
                     unsafe {
                         self.cover();
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                        crate::topmost::raise_all();
                         SetTimer(Some(self.hwnd), T_HIDE, START_DELAY + kind.ms() + 80, None);
                     }
                     return;
@@ -483,6 +493,7 @@ impl Fx {
             unsafe {
                 self.cover();
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                crate::topmost::raise_all();
                 SetTimer(Some(self.hwnd), T_HIDE, START_DELAY + ms + 80, None);
             }
             Ok(())
